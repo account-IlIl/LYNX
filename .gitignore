@@ -1,0 +1,9 @@
+# Build artifacts / local state — never commit these
+__pycache__/
+*.pyc
+bin/
+obj/
+output/
+profiles/
+*.user
+.vs/

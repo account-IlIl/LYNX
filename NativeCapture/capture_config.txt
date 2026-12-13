@@ -1,0 +1,7 @@
+module=GameAssembly.dll
+out_path=E:\Laced_Projects\Tools\lynx-ud\output\20261213-124114\global-metadata.dat
+done_path=E:\Laced_Projects\Tools\lynx-ud\output\20261213-124114\global-metadata.dat.done
+log_path=E:\Laced_Projects\Tools\lynx-ud\output\20261213-124114\global-metadata.dat.log
+bp_rvas=0x78A70C
+size_hint=32213116
+timeout_sec=220
