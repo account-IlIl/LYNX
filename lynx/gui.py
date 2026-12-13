@@ -10,9 +10,11 @@ Modes mirror Program.cs exactly:
   - Diagnose         --diagnose / --probe / --selftest
   - Analyze only     --analyze-game --game ...
 
-Run:  python gui.py            (desktop window)
-      flet run gui.py          (same, via flet CLI)
+Run (from lynx/):  python gui.py            (desktop window)
+                   flet run gui.py          (same, via flet CLI)
 Requires: pip install -r requirements-gui.txt
+ROOT below is this file's folder (lynx/), so all sibling paths resolve
+from anywhere — the repo root only holds README.md + LICENSE.
 """
 
 from __future__ import annotations

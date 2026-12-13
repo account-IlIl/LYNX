@@ -1,4 +1,5 @@
 # Build artifacts / local state — never commit these
+# (lives in lynx/; patterns are relative to this folder)
 __pycache__/
 *.pyc
 bin/
