@@ -7,8 +7,7 @@ running games whose on-disk metadata is encrypted, then feeds it plus
 `GameAssembly.dll` to Il2CppDumper for a full dump (`dump.cs`, `script.json`,
 IDA/Ghidra scripts, dummy DLLs).
 
-**All source lives under [`lynx/`](lynx/)** — this root README is just the
-front door, same pattern as KYRO (`kyro-cleaner/`). Open `lynx/` for the C#
+**All source lives under [`lynx/`](lynx/)** — Open `lynx/` for the C#
 CLI, the native HWBP capture, the vendored Il2CppDumper, and the Flet GUI.
 
 ## Quick start
