@@ -52,6 +52,7 @@ ACCENT = "#3B82F6"       # logo blue
 SURFACE = "#121826"      # section card
 FIELD_BG = "#0E1626"     # text field fill
 MUTED = ft.Colors.GREY_400
+DISCORD_URL = "https://ox0n.cloud/"  # clickable footer watermark
 
 
 def find_exe() -> Path | None:
@@ -706,6 +707,23 @@ def main(page: ft.Page):
             size=11, color=ft.Colors.GREY_500,
         ),
         ft.Text("Built by Laced — https://discord.teamlaced.org/", size=11, color=ft.Colors.GREY_600),
+        # Watermark: centered clickable pill at the very bottom of the tool.
+        # TextButton(url=...) lets flet open the link natively (desktop+web).
+        ft.Row([
+            ft.Container(
+                bgcolor=SURFACE,
+                border_radius=16,
+                padding=10,
+                content=ft.TextButton(
+                    content=ft.Row([
+                        ft.Icon(ft.Icons.CHAT_BUBBLE, size=14, color=ACCENT),
+                        ft.Text("ox0n.cloud", size=12, color=ft.Colors.GREY_400),
+                    ], spacing=6, tight=True),
+                    url=DISCORD_URL,
+                    tooltip="Join the Discord — ox0n.cloud",
+                ),
+            ),
+        ], alignment=ft.MainAxisAlignment.CENTER),
     ], spacing=4)
 
     page.add(header, target_section, mode_section, options_section, log_section, footer)
