@@ -1,3 +1,5 @@
+<p align="center"><img src="lynx/assets/logo.png" width="200" alt="LYNX"></p>
+
 # LYNX — live IL2CPP metadata dumping for encrypted games
 
 LYNX recovers decrypted Unity IL2CPP metadata (`global-metadata.dat`) from
