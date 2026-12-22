@@ -2,6 +2,8 @@
 
 # LYNX — live IL2CPP metadata dumping for encrypted games
 
+LYNX by ox0n — [Discord support · ox0n.cloud](https://ox0n.cloud/)
+
 LYNX recovers decrypted Unity IL2CPP metadata (`global-metadata.dat`) from
 running games whose on-disk metadata is encrypted, then feeds it plus
 `GameAssembly.dll` to Il2CppDumper for a full dump (`dump.cs`, `script.json`,

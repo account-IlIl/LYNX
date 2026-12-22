@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -53,6 +54,182 @@ SURFACE = "#121826"      # section card
 FIELD_BG = "#0E1626"     # text field fill
 MUTED = ft.Colors.GREY_400
 DISCORD_URL = "https://ox0n.cloud/"  # clickable footer watermark
+APP_VERSION = "1.0.0"
+FLET_MIN = (0, 80)   # picker await API (get_directory_path/pick_files are coroutines)
+FLET_MAX = (1, 0)    # pinned/tested: 0.86.5 (see requirements-gui.txt)
+
+
+def _ver_tuple(v) -> tuple[int, int]:
+    parts: list[int] = []
+    for tok in str(v).split("."):
+        m = re.match(r"(\d+)", tok)
+        if not m:
+            break
+        parts.append(int(m.group(1)))
+    while len(parts) < 2:
+        parts.append(0)
+    return parts[0], parts[1]
+
+
+def flet_compat() -> tuple[bool, str]:
+    """True if this interpreter + Flet can run the async picker API we call."""
+    if sys.version_info < (3, 10):
+        return False, (f"Python 3.10+ is required (found {sys.version.split()[0]}). "
+                       "Install Python 3.10+ and re-run lynx\\run-gui.bat.")
+    v = getattr(ft, "__version__", "?")
+    if not (FLET_MIN <= _ver_tuple(v) < FLET_MAX):
+        return False, (f"Flet {v} is incompatible with this GUI (needs >=0.80,<1.0; "
+                       "pinned 0.86.5 — the file-picker API changed). Fix: re-run "
+                       "lynx\\run-gui.bat (rebuilds the project .venv) or run "
+                       "pip install -r requirements-gui.txt in your environment.")
+    return True, f"Python {sys.version.split()[0]} / Flet {v}"
+
+
+def parse_int_value(text, default: int, lo: int, hi: int) -> tuple[int | None, str | None]:
+    """Blank = default (no error); malformed/out-of-range = (None, message).
+
+    Replaces the old silent-fallback num(): a mistyped value must never
+    quietly become a different setting than the one on screen.
+    """
+    t = (text or "").strip()
+    if t == "":
+        return default, None
+    try:
+        v = int(t)
+    except ValueError:
+        return None, f"Enter a whole number between {lo} and {hi} (or blank for {default})."
+    if not lo <= v <= hi:
+        return None, f"Must be between {lo} and {hi} (or blank for {default})."
+    return v, None
+
+
+_WIN_USER_RE = re.compile(r"(?i)\b([a-z]:\\users\\)[^\\/\s]+")
+_UNIX_HOME_RE = re.compile(r"(?<![\w.])(/(?:home|Users)/)[^/\s]+")
+_ABS_PATH_RE = re.compile(r"(?<![\w.:/-])(?:[a-zA-Z]:)?(?:[\\/][^\\/\s\"']+)+[\\/]?")
+
+
+def redact_line(line: str) -> str:
+    """Hide usernames and absolute paths, keeping file names visible."""
+    line = _WIN_USER_RE.sub(r"\1<user>", line)
+    line = _UNIX_HOME_RE.sub(r"\1<user>", line)
+
+    def _base(m: re.Match) -> str:
+        parts = [p for p in re.split(r"[\\/]+", m.group(0)) if p]
+        return "<path>\\" + parts[-1] if parts else m.group(0)
+
+    return _ABS_PATH_RE.sub(_base, line)
+
+
+def redact_log(text: str, max_lines: int = 200) -> str:
+    """Redacted tail of a log, for the copy-preview dialog."""
+    lines = text.splitlines()[-max_lines:]
+    return "\n".join(redact_line(l) for l in lines)
+
+
+class JobTracker:
+    """UI-owned job lifecycle: idle -> running -> (cancelling) -> idle.
+
+    Exactly one terminal result per job; callbacks carrying a stale job id
+    (or a duplicate finish for the current job) are ignored, so late worker
+    messages can never overwrite a newer job's status. The output folder
+    belongs to the job that produced it: a completed job sets current_out,
+    a failed/cancelled one never does, and begin() clears it.
+    """
+
+    def __init__(self, history_max: int = 5):
+        self.state = "idle"  # idle | running | cancelling
+        self.job_id = 0
+        self.last_result: tuple[str, int, int] | None = None  # (status, job_id, rc)
+        self.current_out: str | None = None
+        self.history: list[str] = []
+        self._history_max = history_max
+        self._terminal_for = 0
+        self._cancel_requested = False
+
+    @property
+    def busy(self) -> bool:
+        return self.state in ("running", "cancelling")
+
+    def begin(self) -> int | None:
+        if self.busy:
+            return None
+        self.job_id += 1
+        self.state = "running"
+        self._cancel_requested = False
+        self.current_out = None
+        return self.job_id
+
+    def request_cancel(self, job_id: int) -> bool:
+        if self.busy and job_id == self.job_id and self.state == "running":
+            self.state = "cancelling"
+            self._cancel_requested = True
+            return True
+        return False
+
+    def finish(self, job_id: int, rc: int, outdir: str | None = None) -> str | None:
+        """Return terminal status ('completed'|'cancelled'|'failed') once."""
+        if job_id != self.job_id or self._terminal_for == job_id:
+            return None
+        self._terminal_for = job_id
+        if self._cancel_requested:
+            status = "cancelled"
+        elif rc == 0:
+            status = "completed"
+            if outdir:
+                self.current_out = outdir
+                if outdir in self.history:
+                    self.history.remove(outdir)
+                self.history.insert(0, outdir)
+                del self.history[self._history_max:]
+        else:
+            status = "failed"
+        self.last_result = (status, job_id, rc)
+        self.state = "idle"
+        return status
+
+
+class LogBuffer:
+    """Bounded line history with throttled flush decisions (pure logic).
+
+    append_maybe_flush returns display text only when the flush interval
+    has elapsed, so a burst of worker lines costs ~1 page update per
+    interval instead of one per line. The UI drives it with a monotonic
+    clock; tests drive it with a fake one.
+    """
+
+    def __init__(self, max_stored: int = 2000, display_last: int = 400,
+                 flush_interval: float = 0.15):
+        self.lines: list[str] = []
+        self.total = 0
+        self.max_stored = max_stored
+        self.display_last = display_last
+        self.interval = flush_interval
+        self.last_flush = 0.0
+        self.flushed_total = 0
+
+    def append(self, line: str) -> None:
+        self.lines.append(line)
+        self.total += 1
+        excess = len(self.lines) - self.max_stored
+        if excess > 0:
+            del self.lines[:excess]
+
+    def text(self) -> str:
+        return "\n".join(self.lines[-self.display_last:])
+
+    def all_text(self) -> str:
+        return "\n".join(self.lines)
+
+    def append_maybe_flush(self, line: str, now: float) -> str | None:
+        self.append(line)
+        if now - self.last_flush >= self.interval:
+            return self.flush(now)
+        return None
+
+    def flush(self, now: float) -> str:
+        self.last_flush = now
+        self.flushed_total = self.total
+        return self.text()
 
 
 def find_exe() -> Path | None:
@@ -128,46 +305,62 @@ def derive_files(game_text: str) -> tuple[str | None, str | None]:
 
 
 class Runner:
-    """One subprocess at a time; stdout+stderr drained on a thread."""
+    """One subprocess at a time, owned by a caller-supplied job id.
+
+    on_done(job_id, rc, cancelled) fires exactly once per started job:
+    the pump thread, a failed launch, and Stop can race, so _finish_once
+    guards the single terminal callback. stop() only flags + terminates;
+    it never reports a result itself (the old double-report bug).
+    """
 
     def __init__(self, on_line, on_done):
         self.proc: subprocess.Popen | None = None
         self.on_line = on_line
         self.on_done = on_done
         self.lock = threading.Lock()
+        self._job_id: int | None = None
+        self._cancelled = False
+        self._done = False
 
     @property
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self, exe: Path, args: list[str]) -> bool:
+    def start(self, job_id: int, exe: Path, args: list[str]) -> str:
+        """Return 'started' | 'failed' (on_done already fired) | 'busy'."""
         with self.lock:
             if self.running:
-                return False
-            self.on_line(f"$ {exe.name} " + " ".join(q(a) for a in args), "cmd")
-            try:
-                self.proc = subprocess.Popen(
-                    [str(exe), *args],
-                    cwd=str(ROOT),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            except OSError as e:
-                self.on_line(f"[gui] failed to launch extractor: {e}", "err")
-                self.on_done(1)
-                return False
-            threading.Thread(target=self._pump, daemon=True).start()
-            return True
-
-    def _pump(self):
-        assert self.proc and self.proc.stdout
+                return "busy"
+            self._job_id = job_id
+            self._cancelled = False
+            self._done = False
+            self.proc = None
+        self.on_line(f"$ {exe.name} " + " ".join(q(a) for a in args), "cmd")
         try:
-            for line in self.proc.stdout:
+            proc = subprocess.Popen(
+                [str(exe), *args],
+                cwd=str(ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as e:
+            self.on_line(f"[gui] failed to launch extractor: {e}", "err")
+            self._finish_once(job_id, 1)
+            return "failed"
+        with self.lock:
+            self.proc = proc
+        threading.Thread(target=self._pump, args=(job_id, proc), daemon=True).start()
+        return "started"
+
+    def _pump(self, job_id: int, proc: subprocess.Popen):
+        assert proc.stdout
+        try:
+            for line in proc.stdout:
                 line = ANSI_RE.sub("", line.rstrip("\n"))
                 if line:
                     kind = "err" if line.startswith("ERROR:") else "out"
@@ -175,27 +368,38 @@ class Runner:
         except Exception:
             pass
         finally:
-            self.on_done(self.proc.wait())
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            self._finish_once(job_id, proc.wait())
 
-    def stop(self):
+    def stop(self, job_id: int) -> None:
+        """Flag cancellation and terminate. The pump reports the result."""
         with self.lock:
-            if self.running:
+            if self._job_id != job_id:
+                return
+            self._cancelled = True
+            proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
                 try:
-                    self.proc.terminate()
-                    self.proc.wait(timeout=5)
+                    proc.kill()
                 except Exception:
-                    try:
-                        self.proc.kill()
-                    except Exception:
-                        pass
-                self.on_line("[gui] stopped by user", "err")
+                    pass
+        self.on_line("[gui] stopped by user", "err")
 
-
-def num(txt: str | None, default: int) -> int:
-    try:
-        return int(str(txt).strip())
-    except Exception:
-        return default
+    def _finish_once(self, job_id: int, rc: int) -> None:
+        with self.lock:
+            if self._done or self._job_id != job_id:
+                return
+            self._done = True
+            cancelled = self._cancelled
+            cb = self.on_done
+        cb(job_id, rc, cancelled)
 
 
 def main(page: ft.Page):
@@ -215,8 +419,11 @@ def main(page: ft.Page):
         pass
 
     exe_path = find_exe()
-    state = {"outdir": None, "busy": False}
-    log_lines: list[str] = []
+    compat_ok, compat_msg = flet_compat()
+    tracker = JobTracker()
+    logbuf = LogBuffer()
+    jobs_outdir: dict[int, str | None] = {}
+    close_after_cancel = {"flag": False}
 
     # --- shared picker (service, not overlay control — see _get_picker) ----
     _picker: dict = {"instance": None}
@@ -297,55 +504,299 @@ def main(page: ft.Page):
     )
     progress = ft.ProgressBar(visible=False, width=360)
     last_out = ft.Text("", size=12, color=ft.Colors.CYAN_300, selectable=True)
+    if not compat_ok:
+        _chip_bg, _chip_fg, _chip_icon, _chip_text = "#7F1D1D", ft.Colors.RED_300, ft.Icons.ERROR, "Setup issue — Flet/Python incompatible"
+    elif exe_path is None:
+        _chip_bg, _chip_fg, _chip_icon, _chip_text = "#7F1D1D", ft.Colors.RED_300, ft.Icons.ERROR, "Extractor NOT FOUND — see footer"
+    else:
+        _chip_bg, _chip_fg, _chip_icon, _chip_text = "#14532D", ft.Colors.GREEN_300, ft.Icons.CHECK_CIRCLE, "Extractor ready"
     status_chip = ft.Container(
-        bgcolor="#14532D" if exe_path else "#7F1D1D",
+        bgcolor=_chip_bg,
         border_radius=16,
         padding=10,
         content=ft.Row([
-            ft.Icon(ft.Icons.CHECK_CIRCLE if exe_path else ft.Icons.ERROR,
-                    size=15, color=ft.Colors.GREEN_300 if exe_path else ft.Colors.RED_300),
-            ft.Text("Extractor ready" if exe_path else "Extractor NOT FOUND — see footer",
-                    size=11, color=ft.Colors.WHITE),
+            ft.Icon(_chip_icon, size=15, color=_chip_fg),
+            ft.Text(_chip_text, size=11, color=ft.Colors.WHITE),
         ], spacing=6, tight=True),
     )
 
-    # --- log / output wiring -------------------------------------------------
+    # --- log / job wiring ------------------------------------------------------
+    # The UI owns job state (JobTracker): busy is marked BEFORE the worker
+    # starts, exactly one terminal result lands per job, and log redraws are
+    # batched (~150ms) instead of one page update per line.
+    def _safe_update():
+        try:
+            page.update()
+        except Exception:
+            pass
+
+    state_text = ft.Text("Idle", size=13, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300)
+    summary_text = ft.Text("", size=12, color=MUTED)
+    history_text = ft.Text("", size=11, color=ft.Colors.GREY_500)
+    pending_text = ft.Text("", size=11, color=ft.Colors.AMBER_300, visible=False)
+    _flush_timer: dict = {"t": None}
+
+    def flush_log(force: bool = False):
+        _flush_timer["t"] = None
+        if pause_chk.value and not force:
+            n_new = logbuf.total - logbuf.flushed_total
+            pending_text.value = f"+{n_new} new line(s) — unpause auto-scroll to view"
+            pending_text.visible = n_new > 0
+            _safe_update()
+            return
+        log.value = logbuf.flush(time.monotonic())
+        pending_text.visible = False
+        _safe_update()
+
+    def _schedule_flush():
+        if _flush_timer["t"] is None:
+            t = threading.Timer(0.15, flush_log, kwargs={"force": False})
+            t.daemon = True
+            _flush_timer["t"] = t
+            t.start()
+
     def append_line(txt: str, _kind: str = "out"):
-        stamp = time.strftime("%H:%M:%S")
-        log_lines.append(f"[{stamp}] {txt}")
-        if len(log_lines) > 4000:
-            del log_lines[:1000]
-        log.value = "\n".join(log_lines[-1200:])
-        page.update()
+        line = f"[{time.strftime('%H:%M:%S')}] {txt}"
+        if pause_chk.value:
+            logbuf.append(line)
+            _schedule_flush()
+            return
+        text = logbuf.append_maybe_flush(line, time.monotonic())
+        if text is not None:
+            log.value = text
+            _safe_update()
+        else:
+            _schedule_flush()
 
     def open_outdir(_e=None):
-        d = state.get("outdir")
+        d = tracker.current_out
         if d and Path(d).exists():
             try:
                 os.startfile(str(d))  # noqa: S606 — Windows Explorer
             except Exception as ex:
                 append_line(f"[gui] could not open output dir: {ex}", "err")
         else:
-            append_line("[gui] No output folder yet — run an extraction first.", "err")
+            append_line("[gui] No current output folder — Open enables after a completed job writes one.", "err")
 
-    def on_done(rc: int):
-        ok = rc == 0
-        append_line(f"[gui] finished — exit {rc}{'' if ok else ' (see output above)'}",
-                    "out" if ok else "err")
-        if state.get("outdir"):
-            last_out.value = f"Output: {state['outdir']}"
-        set_busy(False)
+    def on_done(job_id: int, rc: int, _cancelled: bool):
+        outdir = jobs_outdir.pop(job_id, None)
+        status = tracker.finish(job_id, rc, outdir)
+        if status is None:
+            return  # stale/duplicate callback — never overwrite a newer job
+        flush_log(force=True)
+        if status == "completed":
+            last_out.value = (f"Output: {tracker.current_out}" if tracker.current_out
+                              else "Completed (CLI did not report an output dir)")
+        summary_text.value = (f"Job #{job_id}: {status} (exit {rc})" +
+                              (f" — {tracker.current_out}" if status == "completed" and tracker.current_out else ""))
+        if len(tracker.history) > 1:
+            history_text.value = "Previous outputs: " + " · ".join(Path(p).name for p in tracker.history[1:])
+        append_line(f"[gui] finished — {status} (exit {rc})",
+                    "out" if status == "completed" else "err")
+        refresh_controls()
+        if close_after_cancel["flag"]:
+            close_after_cancel["flag"] = False
+            try:
+                page.window.prevent_close = False
+                page.window.close()
+            except Exception:
+                pass
 
     runner = Runner(append_line, on_done)
 
     def tracked_line(txt: str, kind: str):
         m = OUTDIR_RE.search(txt)
         if m:
-            state["outdir"] = m.group(1).strip()
-            last_out.value = f"Output: {state['outdir']}"
+            jobs_outdir[tracker.job_id] = m.group(1).strip()
         append_line(txt, kind)
 
     runner.on_line = tracked_line
+
+    def refresh_controls():
+        busy = tracker.busy
+        progress.visible = busy
+        run_btn.disabled = busy or not compat_ok
+        analyze_btn.disabled = busy or not compat_ok
+        selftest_btn.disabled = busy or not compat_ok
+        stop_btn.disabled = not busy or tracker.state == "cancelling"
+        cur = tracker.current_out
+        open_btn.disabled = not (cur and Path(cur).exists())
+        state_text.value = {
+            "idle": "Idle",
+            "running": f"Running job #{tracker.job_id}…",
+            "cancelling": f"Cancelling job #{tracker.job_id}…",
+        }[tracker.state]
+        _safe_update()
+
+    def launch_job(args: list[str]) -> bool:
+        """Begin a job: UI goes busy BEFORE the worker can call back."""
+        if not compat_ok:
+            append_line(f"[gui] setup incompatible — {compat_msg}", "err")
+            return False
+        exe = require_exe()
+        if exe is None:
+            return False
+        if tracker.busy or runner.running:
+            append_line("[gui] A job is already running.", "err")
+            return False
+        job_id = tracker.begin()
+        if job_id is None:
+            return False
+        jobs_outdir[job_id] = (out_field.value or "").strip() or None
+        refresh_controls()  # busy first — a fast finish can no longer strand disabled controls
+        result = runner.start(job_id, exe, args)
+        if result == "busy":
+            jobs_outdir.pop(job_id, None)
+            tracker.finish(job_id, 1)
+            refresh_controls()
+            append_line("[gui] extractor busy — job not started; UI reset.", "err")
+            return False
+        return result == "started"  # 'failed' already settled via on_done
+
+    def int_field(f, label, default, lo, hi) -> int | None:
+        """Validated numeric field: blank=default, bad input = error + focus."""
+        v, err = parse_int_value(f.value, default, lo, hi)
+        if err is not None:
+            f.error_text = err
+            try:
+                f.focus()
+            except Exception:
+                pass
+            append_line(f"[gui] {label}: {err}", "err")
+            return None
+        f.error_text = None
+        return v
+
+    for _f in (wait_field, poll_field, timeout_field, probe_len_field):
+        _f.on_change = lambda e, f=_f: setattr(f, "error_text", None)
+
+    # --- clipboard / dialogs (services, like FilePicker) -----------------------
+    _clipboard: dict = {"instance": None}
+
+    def _get_clipboard() -> ft.Clipboard:
+        if _clipboard["instance"] is None:
+            cb = ft.Clipboard()
+            services = getattr(page, "services", None)
+            if services is not None:
+                services.append(cb)
+            else:
+                page.overlay.append(cb)
+            _clipboard["instance"] = cb
+            page.update()
+        return _clipboard["instance"]
+
+    def _pop_dialog():
+        try:
+            page.pop_dialog()
+        except Exception:
+            pass
+
+    async def copy_redacted_clicked(_e=None):
+        preview = redact_log(logbuf.all_text())
+        if not preview.strip():
+            append_line("[gui] Log is empty — nothing to copy yet.", "err")
+            return
+
+        async def _do_copy(_e2=None):
+            try:
+                await _get_clipboard().set(preview)
+                append_line(f"[gui] Redacted log copied ({len(preview.splitlines())} lines; usernames/paths hidden).", "out")
+            except Exception as ex:
+                append_line(f"[gui] Clipboard unavailable ({ex}) — select the preview text to copy manually.", "err")
+            _pop_dialog()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Copy redacted log — preview"),
+            content=ft.Column([
+                ft.Text("Exact text that will be copied. Usernames and absolute paths are hidden; file names stay visible. Nothing is sent anywhere.",
+                        size=11, color=MUTED),
+                ft.TextField(multiline=True, min_lines=12, max_lines=12, read_only=True,
+                             value=preview, text_size=11,
+                             text_style=ft.TextStyle(font_family="Consolas, monospace")),
+            ], spacing=8),
+            actions=[ft.TextButton("Copy", on_click=_do_copy),
+                     ft.TextButton("Close", on_click=lambda e: _pop_dialog())],
+        )
+        try:
+            page.show_dialog(dlg)
+        except Exception as ex:
+            append_line(f"[gui] Could not open preview dialog ({ex}).", "err")
+
+    def about_clicked(_e=None):
+        lines = [
+            f"LYNX GUI {APP_VERSION}",
+            f"Extractor: {exe_path or '(not found — build the CLI first)'}",
+            f"Flet: {getattr(ft, '__version__', '?')}  •  Python: {sys.version.split()[0]}",
+            "",
+            "LYNX by ox0n",
+            "",
+            "Credits",
+            "• Il2CppDumper — upstream by Perfare (MIT; bundled under lynx/Il2CppDumper/, see its LICENSE).",
+            "• Flet — Apache-2.0 (see installed package metadata).",
+        ]
+        dlg = ft.AlertDialog(
+            title=ft.Text("About LYNX"),
+            content=ft.Column(
+                [ft.Text(l, size=12) for l in lines] +
+                [ft.TextButton("Discord support · ox0n.cloud", url=DISCORD_URL)],
+                spacing=4),
+            actions=[ft.TextButton("Close", on_click=lambda e: _pop_dialog())],
+        )
+        try:
+            page.show_dialog(dlg)
+        except Exception as ex:
+            append_line(f"[gui] Could not open About dialog ({ex}).", "err")
+
+    def on_close(_e=None):
+        if tracker.busy:
+            try:
+                page.window.prevent_close = True
+            except Exception:
+                pass
+
+            def _cancel_and_close(_e2=None):
+                _pop_dialog()
+                close_after_cancel["flag"] = True
+                if tracker.request_cancel(tracker.job_id):
+                    refresh_controls()
+                    runner.stop(tracker.job_id)
+
+            def _keep_running(_e2=None):
+                _pop_dialog()
+                try:
+                    page.window.prevent_close = False
+                except Exception:
+                    pass
+
+            dlg = ft.AlertDialog(
+                title=ft.Text("Job still running"),
+                content=ft.Text(f"Job #{tracker.job_id} is running. Cancel it and close LYNX, or keep it running?",
+                                size=12),
+                actions=[ft.TextButton("Cancel task & close", on_click=_cancel_and_close),
+                         ft.TextButton("Keep running", on_click=_keep_running)],
+            )
+            try:
+                page.show_dialog(dlg)
+            except Exception:
+                _keep_running()
+            return
+        if runner.running:
+            runner.stop(tracker.job_id)
+        flush_log(force=True)
+
+    try:
+        page.on_close = on_close
+    except Exception:
+        pass
+
+    def _on_pause_change(_e=None):
+        if not pause_chk.value:
+            flush_log(force=True)
+
+    pause_chk = ft.Checkbox(label="Pause auto-scroll", value=False, on_change=_on_pause_change)
+    show_log_chk = ft.Checkbox(label="Show log", value=True,
+                                on_change=lambda e: (setattr(log, "visible", show_log_chk.value), _safe_update()))
+    copy_btn = ft.TextButton("Copy redacted log", icon=ft.Icons.CONTENT_COPY, on_click=copy_redacted_clicked)
 
     # --- derived-file sync ---------------------------------------------------
     def sync_derived(from_picker=False):
@@ -396,7 +847,10 @@ def main(page: ft.Page):
                 return None
             args.append("--diagnose")
             if (probe_field.value or "").strip():
-                args += ["--probe", probe_field.value.strip(), str(num(probe_len_field.value, 512))]
+                plen = int_field(probe_len_field, "Probe length", 512, 16, 65536)
+                if plen is None:
+                    return None
+                args += ["--probe", probe_field.value.strip(), str(plen)]
             if meta_hint:
                 args += ["--metadata-hint", meta_hint]
             return args
@@ -410,7 +864,10 @@ def main(page: ft.Page):
             args += ["--native-capture", "--game", target]
             if (bp_rva_field.value or "").strip():
                 args += ["--bp-rva", bp_rva_field.value.strip()]
-            args += ["--capture-timeout", str(num(timeout_field.value, 240))]
+            ctimeout = int_field(timeout_field, "Capture timeout", 240, 1, 3600)
+            if ctimeout is None:
+                return None
+            args += ["--capture-timeout", str(ctimeout)]
         elif game or ga:
             args += ["--game", game or ga]
         elif launch:
@@ -444,23 +901,18 @@ def main(page: ft.Page):
             args += ["--out", out_field.value.strip()]
         if (dumper_field.value or "").strip():
             args += ["--dumper", dumper_field.value.strip()]
-        args += ["--wait", str(num(wait_field.value, 120)), "--poll", str(num(poll_field.value, 5))]
-        if mode == "diagnose":
-            pass  # handled above
+        wait_s = int_field(wait_field, "Wait", 120, 0, 3600)
+        if wait_s is None:
+            return None
+        poll_s = int_field(poll_field, "Poll", 5, 1, 300)
+        if poll_s is None:
+            return None
+        args += ["--wait", str(wait_s), "--poll", str(poll_s)]
         if no_dump.value:
             args.append("--no-dump")
         if module_mem.value:
             args.append("--module-from-memory")
         return args
-
-    def set_busy(b: bool):
-        state["busy"] = b
-        progress.visible = b
-        run_btn.disabled = b
-        stop_btn.disabled = not b
-        analyze_btn.disabled = b
-        selftest_btn.disabled = b
-        page.update()
 
     def require_exe() -> Path | None:
         exe = find_exe()
@@ -470,19 +922,17 @@ def main(page: ft.Page):
         return exe
 
     def run_clicked(_e=None):
-        exe = require_exe()
-        if exe is None:
+        if not compat_ok:
+            append_line(f"[gui] setup incompatible — {compat_msg}", "err")
             return
         args = build_args()
         if args is None:
             return
-        state["outdir"] = (out_field.value or "").strip() or None
-        if runner.start(exe, args):
-            set_busy(True)
+        launch_job(args)
 
     def analyze_clicked(_e=None):
-        exe = require_exe()
-        if exe is None:
+        if not compat_ok:
+            append_line(f"[gui] setup incompatible — {compat_msg}", "err")
             return
         target = (game_path.value or "").strip() or (ga_field.value or "").strip() \
             or (meta_field.value or "").strip()
@@ -493,20 +943,27 @@ def main(page: ft.Page):
         meta_hint = (meta_field.value or "").strip()
         if meta_hint and meta_hint != target:
             args += ["--metadata-hint", meta_hint]
-        if runner.start(exe, args):
-            set_busy(True)
+        launch_job(args)
 
     def selftest_clicked(_e=None):
-        exe = require_exe()
-        if exe is None:
+        if not compat_ok:
+            append_line(f"[gui] setup incompatible — {compat_msg}", "err")
             return
-        if runner.start(exe, ["--selftest"]):
-            set_busy(True)
+        launch_job(["--selftest"])
+
+    def stop_clicked(_e=None):
+        if tracker.request_cancel(tracker.job_id):
+            append_line(f"[gui] cancelling job #{tracker.job_id}…", "err")
+            refresh_controls()
+            runner.stop(tracker.job_id)
 
     def clear_log(_e=None):
-        log_lines.clear()
+        logbuf.lines.clear()
+        logbuf.total = 0
+        logbuf.flushed_total = 0
         log.value = ""
-        page.update()
+        pending_text.visible = False
+        _safe_update()
 
     # --- pickers (async in flet >= 0.80 — MUST await, handlers async def) -----
     def _initial_dir(f) -> str | None:
@@ -601,11 +1058,12 @@ def main(page: ft.Page):
     _Btn = getattr(ft, "Button", None) or ft.ElevatedButton
     _Filled = getattr(ft, "FilledButton", None) or _Btn
     run_btn = _Filled("Run extraction", icon=ft.Icons.PLAY_ARROW, on_click=run_clicked)
-    stop_btn = _Btn("Stop", icon=ft.Icons.STOP, on_click=lambda _e: runner.stop(), disabled=True)
+    stop_btn = _Btn("Stop", icon=ft.Icons.STOP, on_click=stop_clicked, disabled=True)
     analyze_btn = _Btn("Analyze game", icon=ft.Icons.SEARCH, on_click=analyze_clicked)
     selftest_btn = _Btn("Self-test", icon=ft.Icons.SCIENCE, on_click=selftest_clicked)
-    open_btn = _Btn("Open output", icon=ft.Icons.FOLDER_OPEN, on_click=open_outdir)
+    open_btn = _Btn("Open output", icon=ft.Icons.FOLDER_OPEN, on_click=open_outdir, disabled=True)
     clear_btn = ft.TextButton("Clear log", on_click=clear_log)
+    about_btn = _Btn("About", icon=ft.Icons.INFO, on_click=about_clicked)
 
     def icon_btn(icon, tip, handler):
         return ft.IconButton(icon, tooltip=tip, on_click=handler)
@@ -641,6 +1099,9 @@ def main(page: ft.Page):
         ], spacing=2, expand=True),
         status_chip,
     ], spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+    # Current state at the top; last-job summary + history beneath it.
+    state_row = ft.Column([state_text, summary_text, history_text], spacing=2)
 
     target_section = section(
         "Target game",
@@ -690,13 +1151,19 @@ def main(page: ft.Page):
     actions = ft.Column([
         ft.Row([run_btn, stop_btn, analyze_btn, selftest_btn],
                spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-        ft.Row([open_btn, clear_btn, progress],
+        ft.Row([open_btn, clear_btn, about_btn, progress],
                spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
     ], spacing=8)
 
     log_section = ft.Container(
         bgcolor=SURFACE, border_radius=12, padding=16,
-        content=ft.Column([actions, last_out, log], spacing=8),
+        content=ft.Column([
+            actions,
+            ft.Row([pause_chk, show_log_chk, copy_btn, pending_text],
+                   spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            last_out,
+            log,
+        ], spacing=8),
     )
 
     footer = ft.Column([
@@ -706,9 +1173,8 @@ def main(page: ft.Page):
             "Or point LYNX_EXE at LiveIl2CppExtractor.exe. Run the GUI elevated if OpenProcess fails (Access Denied).",
             size=11, color=ft.Colors.GREY_500,
         ),
-        ft.Text("Built by Laced — https://discord.teamlaced.org/", size=11, color=ft.Colors.GREY_600),
-        # Watermark: centered clickable pill at the very bottom of the tool.
-        # TextButton(url=...) lets flet open the link natively (desktop+web).
+        # Single footer credit/support destination (displayed domain == URL host):
+        # "LYNX by ox0n" + Discord support · ox0n.cloud, one clickable pill.
         ft.Row([
             ft.Container(
                 bgcolor=SURFACE,
@@ -717,17 +1183,21 @@ def main(page: ft.Page):
                 content=ft.TextButton(
                     content=ft.Row([
                         ft.Icon(ft.Icons.CHAT_BUBBLE, size=14, color=ACCENT),
-                        ft.Text("ox0n.cloud", size=12, color=ft.Colors.GREY_400),
+                        ft.Text("LYNX by ox0n · Discord support · ox0n.cloud", size=12, color=ft.Colors.GREY_400),
                     ], spacing=6, tight=True),
                     url=DISCORD_URL,
-                    tooltip="Join the Discord — ox0n.cloud",
+                    tooltip="Discord support for LYNX",
                 ),
             ),
         ], alignment=ft.MainAxisAlignment.CENTER),
     ], spacing=4)
 
-    page.add(header, target_section, mode_section, options_section, log_section, footer)
+    page.add(header, state_row, target_section, mode_section, options_section, log_section, footer)
+    refresh_controls()
     append_line("[gui] ready. Pick a game folder/file (GameAssembly + metadata auto-fill), choose a mode, hit Run extraction.", "out")
+    append_line(f"[gui] environment: {compat_msg}", "out" if compat_ok else "err")
+    if not compat_ok:
+        append_line("[gui] Runs are disabled until the environment above is fixed (re-run lynx\\run-gui.bat). Pickers/Open output stay available for inspection.", "err")
     if exe_path is None:
         append_line("[gui] WARNING: CLI exe not found — GUI loads, runs will fail until built. See footer.", "err")
 

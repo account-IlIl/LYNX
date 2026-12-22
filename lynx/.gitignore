@@ -8,3 +8,4 @@ output/
 profiles/
 *.user
 .vs/
+.venv/

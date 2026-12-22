@@ -1,1 +1,5 @@
-flet>=0.24,<1
+# Tested on Windows with Python 3.12.3 + Flet 0.86.5 (picker methods are async there).
+# Locked to the tested version: older Flet (e.g. 0.24.x) has synchronous picker
+# methods and is incompatible with gui.py. Install into the project .venv only --
+# run-gui.bat / run-gui.ps1 do this for you; never install system-wide.
+flet==0.86.5
